@@ -164,7 +164,7 @@ router.post("/forgot-password", auth.forgotPassword);
  *       400:
  *         description: Invalid or expired OTP
  */
-router.post("/verify-otp", auth.verifyOTP);
+// router.post("/verify-otp", auth.verifyOTP);
 
 /**
  * @swagger

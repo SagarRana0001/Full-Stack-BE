@@ -1,9 +1,11 @@
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const crypto = require("crypto");
 const db = require("../config/db");
 const jwtConfig = require("../config/jwt");
-const { sendOTPEmail } = require("../config/email");
+const crypto = require("crypto");
+const nodemailer = require("nodemailer");
+
+const sendEmail = require("../utils/sendEmail");
 
 /* REGISTER */
 exports.register = async (req, res) => {
@@ -53,148 +55,14 @@ exports.login = (req, res) => {
         expiresIn: jwtConfig.expiresIn,
       });
 
-      res.json({ 
+      res.json({
         token,
         user: {
           id: user.id,
           name: user.name,
-          email: user.email
-        }
+          email: user.email,
+        },
       });
-    }
-  );
-};
-
-/* FORGOT PASSWORD - SEND OTP */
-exports.forgotPassword = async (req, res) => {
-  const { email } = req.body;
-
-  // Generate 6-digit OTP
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
-  const expiry = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
-
-  db.query(
-    "UPDATE users SET reset_token=?, reset_token_expiry=? WHERE email=?",
-    [otp, expiry, email],
-    async (err, result) => {
-      if (err) {
-        return res.status(500).json({ message: "Failed to generate OTP" });
-      }
-      if (!result.affectedRows) {
-        return res.status(404).json({ message: "Email not found" });
-      }
-
-      // Send OTP via email
-      try {
-        await sendOTPEmail(email, otp);
-        res.json({
-          message: "OTP has been sent to your email address",
-        });
-      } catch (emailError) {
-        console.error("Error sending email:", emailError);
-        
-        // Development fallback: If email not configured, return OTP in response for testing
-        if (emailError.code === "EMAIL_NOT_CONFIGURED" && process.env.NODE_ENV !== "production") {
-          console.log("⚠️  Email not configured. OTP for development:", otp);
-          res.json({
-            message: "OTP generated (Email service not configured - Development mode)",
-            otp: otp, // Only in development
-            development: true
-          });
-          return;
-        }
-        
-        // Provide more specific error messages
-        let errorMessage = "Failed to send email. Please try again later.";
-        
-        if (emailError.code === "EMAIL_NOT_CONFIGURED") {
-          errorMessage = "Email service is not configured. Please contact administrator.";
-          console.error("⚠️  SMTP credentials missing in .env file");
-        } else if (emailError.code === "EAUTH") {
-          errorMessage = "Email authentication failed. Please check SMTP credentials.";
-          console.error("⚠️  Invalid SMTP credentials");
-        } else if (emailError.code === "ECONNECTION") {
-          errorMessage = "Could not connect to email server. Please try again later.";
-          console.error("⚠️  SMTP connection failed");
-        } else if (emailError.response) {
-          errorMessage = `Email server error: ${emailError.response}`;
-        }
-        
-        res.status(500).json({ 
-          message: errorMessage,
-          error: process.env.NODE_ENV === "development" ? emailError.message : undefined
-        });
-      }
-    }
-  );
-};
-
-/* VERIFY OTP */
-exports.verifyOTP = (req, res) => {
-  const { email, otp } = req.body;
-
-  db.query(
-    "SELECT * FROM users WHERE email = ? AND reset_token = ? AND reset_token_expiry > NOW()",
-    [email, otp],
-    (err, result) => {
-      if (err) {
-        return res.status(500).json({ message: "Failed to verify OTP" });
-      }
-      if (!result.length) {
-        return res.status(400).json({ message: "Invalid or expired OTP" });
-      }
-
-      // OTP verified successfully - return success (no auto-login)
-      res.json({ 
-        message: "OTP verified successfully",
-        verified: true
-      });
-    }
-  );
-};
-
-/* RESET PASSWORD WITH OTP */
-exports.resetPassword = async (req, res) => {
-  const { email, otp, newPassword, confirmPassword } = req.body;
-
-  // Validate password match
-  if (newPassword !== confirmPassword) {
-    return res.status(400).json({ message: "Passwords do not match" });
-  }
-
-  if (newPassword.length < 6) {
-    return res.status(400).json({ message: "Password must be at least 6 characters" });
-  }
-
-  // Verify OTP first
-  db.query(
-    "SELECT * FROM users WHERE email = ? AND reset_token = ? AND reset_token_expiry > NOW()",
-    [email, otp],
-    async (err, result) => {
-      if (err) {
-        return res.status(500).json({ message: "Failed to verify OTP" });
-      }
-      if (!result.length) {
-        return res.status(400).json({ message: "Invalid or expired OTP" });
-      }
-
-      // OTP verified, update password
-      const hashed = await bcrypt.hash(newPassword, 10);
-
-      db.query(
-        "UPDATE users SET password=?, reset_token=NULL, reset_token_expiry=NULL WHERE email=? AND reset_token=?",
-        [hashed, email, otp],
-        (err, updateResult) => {
-          if (err) {
-            return res.status(500).json({ message: "Failed to reset password" });
-          }
-          if (!updateResult.affectedRows) {
-            return res.status(400).json({ message: "Failed to reset password" });
-          }
-
-          res.json({ message: "Password reset successful" });
-        }
-      );
     }
   );
 };
@@ -223,7 +91,9 @@ exports.updateProfile = async (req, res) => {
       return res.status(400).json({ message: "Passwords do not match" });
     }
     if (password.length < 6) {
-      return res.status(400).json({ message: "Password must be at least 6 characters" });
+      return res
+        .status(400)
+        .json({ message: "Password must be at least 6 characters" });
     }
   }
 
@@ -262,12 +132,122 @@ exports.updateProfile = async (req, res) => {
         [req.userId],
         (err, result) => {
           if (err || !result.length) {
-            return res.status(500).json({ message: "Failed to fetch updated profile" });
+            return res
+              .status(500)
+              .json({ message: "Failed to fetch updated profile" });
           }
-          res.json({ 
+          res.json({
             message: "Profile updated successfully",
-            user: result[0]
+            user: result[0],
           });
+        }
+      );
+    }
+  );
+};
+
+/* FORGOT PASSWORD */
+exports.forgotPassword = (req, res) => {
+  const { email } = req.body;
+
+  if (!email) return res.status(400).json({ message: "Email is required" });
+
+  db.query(
+    "SELECT id, email FROM users WHERE email = ?",
+    [email],
+    async (err, result) => {
+      if (err) return res.status(500).json({ message: "Database error" });
+
+      // Always return success (security reason)
+      if (!result.length) {
+        return res.json({
+          message: "If this email exists, a reset link has been sent",
+        });
+      }
+
+      const userEmail = result[0].email;
+
+      // Generate token
+      const resetToken = crypto.randomBytes(32).toString("hex");
+
+      // Hash token to store in DB
+      const hashedToken = crypto
+        .createHash("sha256")
+        .update(resetToken)
+        .digest("hex");
+
+      const expiry = new Date(Date.now() + 15 * 60 * 1000); // 15 min
+
+      // Store hashed token and expiry
+      db.query(
+        "UPDATE users SET reset_token=?, reset_token_expiry=? WHERE email=?",
+        [hashedToken, expiry, userEmail]
+      );
+
+      // Generate reset link for frontend (Vite on port 5173)
+      const resetLink = `${process.env.FRONTEND_URL}/reset-password?token=${resetToken}&email=${userEmail}`;
+
+      // Send email
+      await sendEmail(
+        userEmail,
+        "Reset Password",
+        `Click the link to reset your password:\n\n${resetLink}`
+      );
+
+      res.json({
+        message: "If this email exists, a reset link has been sent",
+      });
+    }
+  );
+};
+
+/* RESET PASSWORD */
+// const crypto = require("crypto");
+// const bcrypt = require("bcryptjs");
+// const db = require("../config/db");
+
+exports.resetPassword = async (req, res) => {
+  const { email, token, newPassword, confirmPassword } = req.body;
+
+  if (!email || !token || !newPassword || !confirmPassword) {
+    return res.status(400).json({ message: "All fields are required" });
+  }
+
+  if (newPassword !== confirmPassword) {
+    return res.status(400).json({ message: "Passwords do not match" });
+  }
+
+  // Hash the token from URL
+  const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
+
+  // Check token & expiry
+  db.query(
+    "SELECT id, reset_token_expiry FROM users WHERE email=? AND reset_token=?",
+    [email, hashedToken],
+    async (err, result) => {
+      if (err) return res.status(500).json({ message: "Database error" });
+      if (!result.length)
+        return res.status(400).json({ message: "Invalid or expired token" });
+
+      const expiry = new Date(result[0].reset_token_expiry);
+      if (expiry < new Date()) {
+        return res.status(400).json({ message: "Token has expired" });
+      }
+
+      // Hash new password
+      const hashedPassword = await bcrypt.hash(newPassword, 10);
+
+      // Update password & clear token
+      db.query(
+        "UPDATE users SET password=?, reset_token=NULL, reset_token_expiry=NULL WHERE email=?",
+        [hashedPassword, email],
+        (err) => {
+          if (err)
+            return res
+              .status(500)
+              .json({ message: "Failed to reset password" });
+
+          res.json({ message: "Password reset successful" });
         }
       );
     }
